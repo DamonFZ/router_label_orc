@@ -549,7 +549,9 @@ class _CameraScanPageState extends State<CameraScanPage> {
               borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
             ),
             padding: const EdgeInsets.fromLTRB(20, 24, 20, 16),
-            constraints: const BoxConstraints(maxHeight: 400),
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(context).size.height * 0.5,
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -564,7 +566,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
                     ),
                   ),
                 ),
-                const SizedBox(height: 16),
+                if (_capturedImage != null) const SizedBox(height: 16),
 
                 // Thumbnail
                 if (_capturedImage != null)
@@ -572,18 +574,26 @@ class _CameraScanPageState extends State<CameraScanPage> {
                     borderRadius: BorderRadius.circular(8),
                     child: Image.file(
                       File(_capturedImage!.path),
-                      height: 140,
+                      height: 120,
                       width: double.infinity,
                       fit: BoxFit.cover,
                     ),
                   ),
-                if (_capturedImage != null) const SizedBox(height: 16),
-
-                // Extracted data — all 5 fields
-                ..._buildFieldRows(),
                 const SizedBox(height: 16),
 
-                // Buttons
+                // Scrollable data area
+                Expanded(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: _buildFieldRows(),
+                    ),
+                  ),
+                ),
+
+                const SizedBox(height: 16),
+
+                // Buttons — fixed at bottom
                 Row(
                   children: [
                     Expanded(
