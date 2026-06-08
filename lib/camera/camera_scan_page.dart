@@ -15,20 +15,75 @@ class CameraScanPage extends StatefulWidget {
 /// Structured data extracted from OCR
 class ScanResult {
   String? mac;
-  String? sn;
-  String? model;
+  String? cmiitId;
+  String? ssid;
+  String? gponSn;
+  String? deviceId;
 
-  /// 业务最低要求：MAC 或 SN 任一有效即可
-  bool get isTrigger => mac != null || sn != null;
+  /// 触发条件：5 个字段中任意 2 个匹配即可
+  bool get isTrigger => matchCount >= 2;
+
+  /// 成功匹配的字段数量
+  int get matchCount {
+    int count = 0;
+    if (mac != null) count++;
+    if (cmiitId != null) count++;
+    if (ssid != null) count++;
+    if (gponSn != null) count++;
+    if (deviceId != null) count++;
+    return count;
+  }
+
+  /// 展示用的字段列表（包含标签和值）
+  List<MapEntry<String, String?>> get fields => [
+        const MapEntry('MAC', null), // placeholder, value set below
+        const MapEntry('CMIIT ID', null),
+        const MapEntry('SSID', null),
+        const MapEntry('GPON SN', null),
+        const MapEntry('设备标识号', null),
+      ];
+
+  String? getMac() => mac;
+  String? getCmiitId() => cmiitId;
+  String? getSsid() => ssid;
+  String? getGponSn() => gponSn;
+  String? getDeviceId() => deviceId;
+
+  String? getFieldByIndex(int index) {
+    switch (index) {
+      case 0:
+        return mac;
+      case 1:
+        return cmiitId;
+      case 2:
+        return ssid;
+      case 3:
+        return gponSn;
+      case 4:
+        return deviceId;
+      default:
+        return null;
+    }
+  }
 
   @override
   bool operator ==(Object other) {
     if (other is! ScanResult) return false;
-    return mac == other.mac && sn == other.sn && model == other.model;
+    return mac == other.mac &&
+        cmiitId == other.cmiitId &&
+        ssid == other.ssid &&
+        gponSn == other.gponSn &&
+        deviceId == other.deviceId;
   }
 
   @override
-  int get hashCode => Object.hash(mac ?? '', sn ?? '', model ?? '');
+  int get hashCode => Object.hash(
+        mac ?? '',
+        cmiitId ?? '',
+        ssid ?? '',
+        gponSn ?? '',
+        deviceId ?? '',
+      );
 }
 
 class _CameraScanPageState extends State<CameraScanPage> {
@@ -43,10 +98,11 @@ class _CameraScanPageState extends State<CameraScanPage> {
   String _recognizedText = '';
 
   // --- Regex patterns ---
-  final _macRegex = RegExp(
-      r'([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})([:-])([0-9A-Fa-f]{2})');
-  final _snRegex = RegExp(r'\b[A-Z0-9]{10,15}\b');
-  final _modelRegex = RegExp(r'\b[A-Z]{1,4}\d{2,4}\b');
+  final _macRegex = RegExp(r'[0-9A-F]{2}[:-][0-9A-F]{2}[:-][0-9A-F]{2}[:-][0-9A-F]{2}[:-][0-9A-F]{2}[:-][0-9A-F]{2}');
+  final _cmiitRegex = RegExp(r'20\d{2}[A-Z]{2}\d{4,}');
+  final _ssidRegex = RegExp(r'(CMCC|ChinaNet)-[a-zA-Z0-9]+');
+  final _gponSnRegex = RegExp(r'\b[A-Z]{4}[A-Z0-9]{8}\b');
+  final _deviceIdRegex = RegExp(r'\b[A-Z0-9]{16,24}\b');
 
   // --- Debounce ---
   ScanResult? _lastResult;
@@ -133,19 +189,57 @@ class _CameraScanPageState extends State<CameraScanPage> {
   ScanResult _extractData(String text) {
     final result = ScanResult();
 
-    final macMatch = _macRegex.firstMatch(text);
-    if (macMatch != null) {
-      result.mac = macMatch.group(0)?.toUpperCase();
+    // Collect all potential matches to filter out duplicates / substrings
+    final macMatches = <String>{};
+    final deviceIdMatches = <String>{};
+
+    // MAC address
+    for (final match in _macRegex.allMatches(text)) {
+      final value = match.group(0)?.toUpperCase();
+      if (value != null && value.isNotEmpty) macMatches.add(value);
     }
 
-    final snMatch = _snRegex.firstMatch(text);
-    if (snMatch != null) {
-      result.sn = snMatch.group(0);
+    // Device ID (16-24 chars) — exclude MAC addresses and shorter substrings
+    for (final match in _deviceIdRegex.allMatches(text)) {
+      final value = match.group(0);
+      if (value == null) continue;
+      // Skip if this matches any MAC address (remove colons/dashes)
+      final normalizedMac = value.replaceAll(RegExp(r'[:-]'), '');
+      bool isMac = false;
+      for (final mac in macMatches) {
+        if (mac.replaceAll(RegExp(r'[:-]'), '') == normalizedMac) {
+          isMac = true;
+          break;
+        }
+      }
+      if (!isMac) {
+        deviceIdMatches.add(value);
+      }
     }
 
-    final modelMatch = _modelRegex.firstMatch(text);
-    if (modelMatch != null) {
-      result.model = modelMatch.group(0);
+    result.mac = macMatches.isNotEmpty ? macMatches.first : null;
+    result.deviceId = deviceIdMatches.isNotEmpty ? deviceIdMatches.first : null;
+
+    // CMIIT ID
+    final cmiitMatch = _cmiitRegex.firstMatch(text);
+    if (cmiitMatch != null) {
+      result.cmiitId = cmiitMatch.group(0);
+    }
+
+    // SSID
+    final ssidMatch = _ssidRegex.firstMatch(text);
+    if (ssidMatch != null) {
+      result.ssid = ssidMatch.group(0);
+    }
+
+    // GPON SN
+    final gponMatch = _gponSnRegex.firstMatch(text);
+    if (gponMatch != null) {
+      final value = gponMatch.group(0);
+      // Exclude if it's a substring of deviceId
+      if (result.deviceId == null || !result.deviceId!.contains(value!)) {
+        result.gponSn = value;
+      }
     }
 
     return result;
@@ -234,8 +328,10 @@ class _CameraScanPageState extends State<CameraScanPage> {
   void _confirmResult() {
     debugPrint('=== 确认识别结果 ===');
     debugPrint('MAC: ${_finalResult?.mac ?? "未识别"}');
-    debugPrint('SN: ${_finalResult?.sn ?? "未识别"}');
-    debugPrint('型号: ${_finalResult?.model ?? "未识别"}');
+    debugPrint('CMIIT ID: ${_finalResult?.cmiitId ?? "未识别"}');
+    debugPrint('SSID: ${_finalResult?.ssid ?? "未识别"}');
+    debugPrint('GPON SN: ${_finalResult?.gponSn ?? "未识别"}');
+    debugPrint('设备标识号: ${_finalResult?.deviceId ?? "未识别"}');
     debugPrint('图片路径: ${_capturedImage?.path ?? "无"}');
     debugPrint('====================');
 
@@ -483,15 +579,8 @@ class _CameraScanPageState extends State<CameraScanPage> {
                   ),
                 if (_capturedImage != null) const SizedBox(height: 16),
 
-                // Extracted data
-                if (_finalResult?.mac != null)
-                  _infoRow('MAC', '${_finalResult!.mac!}  (已识别)',
-                      Colors.green),
-                if (_finalResult?.sn != null)
-                  _infoRow('SN', '${_finalResult!.sn!}  (已识别)',
-                      Colors.green),
-                if (_finalResult?.model != null)
-                  _infoRow('型号', _finalResult!.model!, null),
+                // Extracted data — all 5 fields
+                ..._buildFieldRows(),
                 const SizedBox(height: 16),
 
                 // Buttons
@@ -528,35 +617,43 @@ class _CameraScanPageState extends State<CameraScanPage> {
     );
   }
 
-  Widget _infoRow(String label, String value, Color? statusColor) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 50,
-            child: Text(
-              label,
-              style: const TextStyle(
-                fontWeight: FontWeight.bold,
-                fontSize: 14,
+  static const _fieldLabels = ['MAC', 'CMIIT ID', 'SSID', 'GPON SN', '设备标识号'];
+
+  List<Widget> _buildFieldRows() {
+    if (_finalResult == null) return [];
+    return _fieldLabels.asMap().entries.map((entry) {
+      final value = _finalResult!.getFieldByIndex(entry.key);
+      final displayValue = value != null ? '$value  (已识别)' : '未识别';
+      final color = value != null ? Colors.green : Colors.grey;
+      final fontWeight = value != null ? FontWeight.w600 : null;
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: 80,
+              child: Text(
+                entry.value,
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                ),
               ),
             ),
-          ),
-          Expanded(
-            child: Text(
-              value,
-              style: TextStyle(
-                fontSize: 14,
-                color: statusColor,
-                fontWeight:
-                    statusColor != null ? FontWeight.w600 : null,
+            Expanded(
+              child: Text(
+                displayValue,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: color,
+                  fontWeight: fontWeight,
+                ),
               ),
             ),
-          ),
-        ],
-      ),
-    );
+          ],
+        ),
+      );
+    }).toList();
   }
 }

@@ -3,7 +3,7 @@
     <uses-permission android:name="android.permission.FLASHLIGHT" />
     <uses-feature android:name="android.hardware.camera" android:required="true" />
     <application
-        android:label="ocr_app"
+        android:label="路由资产扫描"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity
