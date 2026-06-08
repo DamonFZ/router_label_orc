@@ -117,10 +117,21 @@ class _CameraScanPageState extends State<CameraScanPage> {
 
   final _scaffoldKey = GlobalKey<ScaffoldMessengerState>();
 
+  /// 当前设备物理方向（用于 InputImage 旋转计算）
+  DeviceOrientation? _currentOrientation;
+
   @override
   void initState() {
     super.initState();
     _initCamera();
+  }
+
+  @override
+  void dispose() {
+    _controller?.stopImageStream();
+    _controller?.dispose();
+    _textRecognizer.close();
+    super.dispose();
   }
 
   Future<void> _initCamera() async {
@@ -353,8 +364,8 @@ class _CameraScanPageState extends State<CameraScanPage> {
     if (Platform.isIOS) {
       rotation = InputImageRotationValue.fromRawValue(sensorOrientation);
     } else if (Platform.isAndroid) {
-      var rotationCompensation =
-          _orientations[_controller!.value.deviceOrientation];
+      final orientation = _currentOrientation ?? _controller!.value.deviceOrientation;
+      var rotationCompensation = _orientations[orientation];
       if (rotationCompensation == null) return null;
       if (camera.lensDirection == CameraLensDirection.front) {
         rotationCompensation = (sensorOrientation + rotationCompensation) % 360;
@@ -395,14 +406,6 @@ class _CameraScanPageState extends State<CameraScanPage> {
   };
 
   @override
-  void dispose() {
-    _controller?.stopImageStream();
-    _controller?.dispose();
-    _textRecognizer.close();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     return ScaffoldMessenger(
       key: _scaffoldKey,
@@ -413,15 +416,23 @@ class _CameraScanPageState extends State<CameraScanPage> {
             if (snapshot.connectionState == ConnectionState.done &&
                 _controller != null &&
                 _controller!.value.isInitialized) {
-              return LayoutBuilder(
-                builder: (context, constraints) {
-                  final totalHeight = constraints.biggest.height;
-                  final cameraHeight = totalHeight * 0.55;
-                  final cameraWidth = constraints.biggest.width;
-                  final size = Size(cameraWidth, cameraHeight);
+              return OrientationBuilder(
+                builder: (context, orientation) {
+                  final isPortrait = orientation == Orientation.portrait;
+                  _currentOrientation = isPortrait
+                      ? DeviceOrientation.portraitUp
+                      : DeviceOrientation.landscapeLeft;
+                  final width = MediaQuery.of(context).size.width;
+                  final height = MediaQuery.of(context).size.height;
 
-                  final scanWidth = cameraWidth * 0.75;
-                  final scanHeight = scanWidth * (2 / 3);
+                  // 动态计算扫描框尺寸
+                  final scanWidth = isPortrait ? width * 0.90 : width * 0.70;
+                  final scanHeight =
+                      isPortrait ? scanWidth * 0.40 : height * 0.60;
+
+                  final cameraWidth = width;
+                  final cameraHeight =
+                      isPortrait ? height * 0.55 : height * 0.70;
                   final scanRect = Rect.fromCenter(
                     center: Offset(cameraWidth / 2, cameraHeight / 2),
                     width: scanWidth,
@@ -448,9 +459,8 @@ class _CameraScanPageState extends State<CameraScanPage> {
                                 Positioned.fill(
                                     child: CameraPreview(_controller!)),
                                 CustomPaint(
-                                  painter:
-                                      ScanFramePainter(scanRect: scanRect),
-                                  size: size,
+                                  painter: ScanFramePainter(scanRect: scanRect),
+                                  size: Size(cameraWidth, cameraHeight),
                                 ),
                               ],
                             ),
@@ -460,8 +470,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
                               color: Colors.grey[100],
                               padding: const EdgeInsets.all(12),
                               child: Column(
-                                crossAxisAlignment:
-                                    CrossAxisAlignment.start,
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Row(
                                     children: [
@@ -499,12 +508,10 @@ class _CameraScanPageState extends State<CameraScanPage> {
                                           )
                                         : ListView.builder(
                                             itemCount: lines.length,
-                                            itemBuilder:
-                                                (context, index) {
+                                            itemBuilder: (context, index) {
                                               return Padding(
                                                 padding:
-                                                    const EdgeInsets
-                                                            .symmetric(
+                                                    const EdgeInsets.symmetric(
                                                         vertical: 2),
                                                 child: Text(
                                                   lines[index],
@@ -522,8 +529,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
                         ],
                       ),
                       // Overlay: confirm panel
-                      if (_showConfirmDialog)
-                        _buildConfirmPanel(),
+                      if (_showConfirmDialog) _buildConfirmPanel(),
                     ],
                   );
                 },
@@ -538,6 +544,8 @@ class _CameraScanPageState extends State<CameraScanPage> {
   }
 
   Widget _buildConfirmPanel() {
+    final isPortrait = MediaQuery.of(context).orientation == Orientation.portrait;
+
     return Positioned.fill(
       child: Container(
         color: Colors.black54,
@@ -550,7 +558,10 @@ class _CameraScanPageState extends State<CameraScanPage> {
             ),
             padding: const EdgeInsets.fromLTRB(20, 24, 20, 16),
             constraints: BoxConstraints(
-              maxHeight: MediaQuery.of(context).size.height * 0.5,
+              maxHeight: MediaQuery.of(context).size.height * 0.6,
+              maxWidth: isPortrait
+                  ? double.infinity
+                  : MediaQuery.of(context).size.width * 0.6,
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -566,7 +577,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
                     ),
                   ),
                 ),
-                if (_capturedImage != null) const SizedBox(height: 16),
+                if (_capturedImage != null) const SizedBox(height: 12),
 
                 // Thumbnail
                 if (_capturedImage != null)
@@ -574,12 +585,12 @@ class _CameraScanPageState extends State<CameraScanPage> {
                     borderRadius: BorderRadius.circular(8),
                     child: Image.file(
                       File(_capturedImage!.path),
-                      height: 120,
+                      height: isPortrait ? 120 : 100,
                       width: double.infinity,
                       fit: BoxFit.cover,
                     ),
                   ),
-                const SizedBox(height: 16),
+                if (_capturedImage != null) const SizedBox(height: 12),
 
                 // Scrollable data area
                 Expanded(
@@ -591,7 +602,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
                   ),
                 ),
 
-                const SizedBox(height: 16),
+                const SizedBox(height: 12),
 
                 // Buttons — fixed at bottom
                 Row(
