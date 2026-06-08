@@ -1,7 +1,11 @@
 import 'dart:io';
+import 'dart:math' as math;
+
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:image/image.dart' as img;
 import 'scan_frame_painter.dart';
 
 class CameraScanPage extends StatefulWidget {
@@ -71,6 +75,58 @@ class ScanResult {
       );
 }
 
+/// 裁剪参数，用于 compute 后台线程（必须可序列化）
+class _CropParams {
+  final String imagePath;
+  final double scanRectRatioX;
+  final double scanRectRatioY;
+  final double scanRectRatioW;
+  final double scanRectRatioH;
+  final bool isPortrait;
+
+  _CropParams({
+    required this.imagePath,
+    required this.scanRectRatioX,
+    required this.scanRectRatioY,
+    required this.scanRectRatioW,
+    required this.scanRectRatioH,
+    required this.isPortrait,
+  });
+}
+
+/// 后台裁剪：将拍照图像按 UI 扫描框比例裁剪出 ROI 区域
+/// 使用 compute 调用，必须为顶级静态同步函数
+String _cropImageInBackground(_CropParams params) {
+  final bytes = File(params.imagePath).readAsBytesSync();
+  final originalImage = img.decodeImage(bytes);
+  if (originalImage == null) throw Exception('Failed to decode image');
+
+  final imgWidth = originalImage.width;
+  final imgHeight = originalImage.height;
+
+  // 根据 UI 扫描框比例计算裁剪坐标
+  final x = (params.scanRectRatioX * imgWidth).round();
+  final y = (params.scanRectRatioY * imgHeight).round();
+  final w = (params.scanRectRatioW * imgWidth).round();
+  final h = (params.scanRectRatioH * imgHeight).round();
+
+  // 边界保护
+  final startX = math.max(0, x);
+  final startY = math.max(0, y);
+  final cropW = math.min(w, imgWidth - startX);
+  final cropH = math.min(h, imgHeight - startY);
+
+  final cropped = img.copyCrop(originalImage,
+      x: startX, y: startY, width: cropW, height: cropH);
+
+  // 保存为临时文件
+  final tempDir = Directory.systemTemp;
+  final tempFile = File('${tempDir.path}/ocr_crop_${DateTime.now().millisecondsSinceEpoch}.jpg');
+  tempFile.writeAsBytesSync(img.encodeJpg(cropped, quality: 95));
+
+  return tempFile.path;
+}
+
 class _CameraScanPageState extends State<CameraScanPage> {
   CameraController? _controller;
   Future<void>? _initializeControllerFuture;
@@ -80,16 +136,21 @@ class _CameraScanPageState extends State<CameraScanPage> {
 
   // --- Regex patterns (case-insensitive) ---
   final _macRegex = RegExp(r'([0-9A-F]{2}[:-]){5}[0-9A-F]{2}', caseSensitive: false);
-  final _ponSnRegex = RegExp(r'(?:XG-PON|GPON|PON)?\s*SN[\s:：]*([A-Z0-9]{12,16})', caseSensitive: false);
-  final _normalSnRegex = RegExp(r'\b(?:SN|S/N)[\s:：]*([A-Z0-9]{10,20})\b', caseSensitive: false);
+  final _ponSnRegex = RegExp(r'(?:XG-PON|GPON|PON)?\s*SN[\s:：.,]*([A-Z0-9]{12,16})', caseSensitive: false);
+  final _normalSnRegex = RegExp(r'\b(?:SN|S/N)[\s:：.,]*([A-Z0-9]{10,20})\b', caseSensitive: false);
   final _productionDateRegex = RegExp(r'20[1-3]\d[-/.]?(?:0[1-9]|1[0-2])[-/.]?(?:0[1-9]|[12]\d|3[01])');
-  final _modelRegex = RegExp(r'[A-Z0-9\-+/]{5,20}', caseSensitive: false);
+  // 强制排除纯数字，型号必须包含字母
+  final _modelRegex = RegExp(r'(?![0-9]+$)([A-Z0-9\-+/]{5,20})', caseSensitive: false);
 
   // --- State machine ---
   bool _isProcessing = false;
   bool _showConfirmDialog = false;
   XFile? _capturedImage;
   ScanResult? _finalResult;
+
+  // UI 扫描框比例（在 build 中计算，传给拍照裁剪逻辑）
+  double? _scanRatioX, _scanRatioY, _scanRatioW, _scanRatioH;
+  bool? _isPortrait;
 
   final _scaffoldKey = GlobalKey<ScaffoldMessengerState>();
 
@@ -128,33 +189,50 @@ class _CameraScanPageState extends State<CameraScanPage> {
     });
   }
 
-  /// 拍照 + OCR 识别主流程
+  /// 拍照 + ROI 裁剪 + OCR 识别主流程
   Future<void> _captureAndRecognize() async {
     if (_isProcessing || _controller == null || !_controller!.value.isInitialized) return;
+
+    // 确保 UI 扫描框比例已计算
+    if (_scanRatioX == null || _scanRatioY == null) return;
 
     setState(() {
       _isProcessing = true;
     });
 
     try {
-      // 1. 高清拍照
+      // 1. 触控对焦
+      await _controller!.setFocusMode(FocusMode.auto);
+      await Future.delayed(const Duration(milliseconds: 500));
+
+      // 2. 高清拍照
       final XFile image = await _controller!.takePicture();
 
-      // 2. 转换为 ML Kit 格式
-      final inputImage = InputImage.fromFilePath(image.path);
+      // 3. 后台裁剪（compute 中执行图像解码和裁剪，不阻塞 UI）
+      final croppedPath = await compute(_cropImageInBackground, _CropParams(
+        imagePath: image.path,
+        scanRectRatioX: _scanRatioX!,
+        scanRectRatioY: _scanRatioY!,
+        scanRectRatioW: _scanRatioW!,
+        scanRectRatioH: _scanRatioH!,
+        isPortrait: _isPortrait ?? true,
+      ));
 
-      // 3. OCR 识别
-      final RecognizedText recognizedText =
-          await _textRecognizer.processImage(inputImage);
+      // 4. 主线程 OCR 识别（ML Kit 依赖 platform channel，必须在主线程）
+      final inputImage = InputImage.fromFilePath(croppedPath);
+      final recognizedText = await _textRecognizer.processImage(inputImage);
+
+      // 清理临时文件
+      try {
+        await File(croppedPath).delete();
+      } catch (_) {}
 
       if (!mounted) return;
 
-      final text = recognizedText.text;
-      final result = _extractData(text);
+      final result = _extractData(recognizedText.text);
 
-      // 4. 判定
+      // 5. 判定
       if (result.isTrigger) {
-        // 成功：弹出确认面板
         _capturedImage = image;
         _finalResult = result;
         await _controller!.pausePreview();
@@ -166,7 +244,6 @@ class _CameraScanPageState extends State<CameraScanPage> {
           });
         }
       } else {
-        // 失败：提示重试
         if (mounted) {
           setState(() {
             _isProcessing = false;
@@ -240,7 +317,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
 
     // 5. Model — scan all text, exclude already-identified strings
     for (final match in _modelRegex.allMatches(text)) {
-      final candidate = match.group(0);
+      final candidate = match.group(1);
       if (candidate == null) continue;
       final upper = candidate.toUpperCase();
       bool isUsed = false;
@@ -311,19 +388,25 @@ class _CameraScanPageState extends State<CameraScanPage> {
                 _controller!.value.isInitialized) {
               return OrientationBuilder(
                 builder: (context, orientation) {
-                  final isPortrait = orientation == Orientation.portrait;
+                  final portrait = orientation == Orientation.portrait;
                   final width = MediaQuery.of(context).size.width;
                   final height = MediaQuery.of(context).size.height;
 
                   // 动态计算扫描框尺寸
-                  final scanWidth = isPortrait ? width * 0.90 : width * 0.70;
-                  final scanHeight =
-                      isPortrait ? scanWidth * 0.40 : height * 0.60;
+                  final scanW = portrait ? width * 0.90 : width * 0.70;
+                  final scanH = portrait ? scanW * 0.40 : height * 0.60;
                   final scanRect = Rect.fromCenter(
                     center: Offset(width / 2, height / 2),
-                    width: scanWidth,
-                    height: scanHeight,
+                    width: scanW,
+                    height: scanH,
                   );
+
+                  // 保存扫描框比例，供拍照裁剪使用
+                  _scanRatioX = scanRect.left / width;
+                  _scanRatioY = scanRect.top / height;
+                  _scanRatioW = scanRect.width / width;
+                  _scanRatioH = scanRect.height / height;
+                  _isPortrait = portrait;
 
                   return Stack(
                     children: [
@@ -338,7 +421,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
 
                       // Shutter button (bottom center)
                       Positioned(
-                        bottom: isPortrait ? 40 : 20,
+                        bottom: portrait ? 40 : 20,
                         left: 0,
                         right: 0,
                         child: Center(
