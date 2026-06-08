@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
@@ -74,58 +73,45 @@ class _CropParams {
 
 /// 后台裁剪：根据 isWideMode 状态从照片中心裁剪出 ROI 区域
 /// 使用 compute 调用，必须为顶级静态同步函数
-/// 使用 math.min/math.max 免疫 Android 相机 EXIF 方向错乱
+/// 严格按 UI 比例裁剪，无任何坐标轴对调
 String _cropImageInBackground(_CropParams params) {
   final bytes = File(params.imagePath).readAsBytesSync();
   var image = img.decodeImage(bytes);
   if (image == null) throw Exception('Failed to decode image');
 
-  // 尝试纠正方向，如果底层无 EXIF 则无事发生
+  // 摆正基础方向
   image = img.bakeOrientation(image);
 
-  // 获取真实的长短边，彻底无视横竖屏状态
-  final int shortSide = math.min(image.width, image.height);
+  debugPrint('>>> 后台裁剪开始: isWideMode=${params.isWideMode}, 原始尺寸=${image.width}x${image.height}');
 
-  // 计算在 UI 视角下，裁剪框的物理尺寸
-  int boxPhysicalWidth;
-  int boxPhysicalHeight;
-
-  if (params.isWideMode) {
-    boxPhysicalWidth = (shortSide * 0.9).toInt();
-    boxPhysicalHeight = (boxPhysicalWidth * (9 / 21)).toInt();
-  } else {
-    boxPhysicalWidth = (shortSide * 0.8).toInt();
-    boxPhysicalHeight = (boxPhysicalWidth * (3 / 4)).toInt();
-  }
-
-  // 映射回真实的像素坐标系
   int cropWidth;
   int cropHeight;
 
-  if (image.width > image.height) {
-    // 图像在内存中是躺着的（未被正确旋转的横向传感器数据）
-    // 此时图像的 X 轴（width）对应手机的垂直高度，Y 轴对应水平宽度
-    cropWidth = boxPhysicalHeight;
-    cropHeight = boxPhysicalWidth;
+  // 核心修复：严禁任何 if-else 的坐标轴对调！
+  // 无论如何，取景框在物理上都是横向矩形（宽 > 高），必须严格按此比例切图
+  if (params.isWideMode) {
+    // 宽幅模式：取图片宽度的 90%，高度严格按照 21:9 比例计算
+    cropWidth = (image.width * 0.9).toInt();
+    cropHeight = (cropWidth * (9 / 21)).toInt();
   } else {
-    // 图像是正常的竖屏状态
-    cropWidth = boxPhysicalWidth;
-    cropHeight = boxPhysicalHeight;
+    // 方块模式：取图片宽度的 80%，高度严格按照 4:3 比例计算
+    cropWidth = (image.width * 0.8).toInt();
+    cropHeight = (cropWidth * (3 / 4)).toInt();
   }
 
-  debugPrint('>>> 后台裁剪: isWideMode=${params.isWideMode}, image=${image.width}x${image.height}, crop=${cropWidth}x$cropHeight');
+  debugPrint('>>> 绝对锁定裁剪尺寸: 宽=$cropWidth, 高=$cropHeight');
 
   // 计算中心点偏移量 (保证居中裁剪)
   int startX = (image.width - cropWidth) ~/ 2;
   int startY = (image.height - cropHeight) ~/ 2;
 
   // 边界安全检查
-  startX = math.max(0, startX);
-  startY = math.max(0, startY);
-  cropWidth = math.min(cropWidth, image.width - startX);
-  cropHeight = math.min(cropHeight, image.height - startY);
+  if (startX < 0) startX = 0;
+  if (startY < 0) startY = 0;
+  if (cropWidth + startX > image.width) cropWidth = image.width - startX;
+  if (cropHeight + startY > image.height) cropHeight = image.height - startY;
 
-  // 执行裁剪
+  // 执行居中安全裁剪
   final cropped = img.copyCrop(
     image,
     x: startX,
