@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
@@ -73,39 +74,58 @@ class _CropParams {
 
 /// 后台裁剪：根据 isWideMode 状态从照片中心裁剪出 ROI 区域
 /// 使用 compute 调用，必须为顶级静态同步函数
+/// 使用 math.min/math.max 免疫 Android 相机 EXIF 方向错乱
 String _cropImageInBackground(_CropParams params) {
   final bytes = File(params.imagePath).readAsBytesSync();
-  final image = img.decodeImage(bytes);
+  var image = img.decodeImage(bytes);
   if (image == null) throw Exception('Failed to decode image');
 
-  debugPrint('>>> 后台裁剪开始: isWideMode=${params.isWideMode}, image=${image.width}x${image.height}');
+  // 尝试纠正方向，如果底层无 EXIF 则无事发生
+  image = img.bakeOrientation(image);
 
+  // 获取真实的长短边，彻底无视横竖屏状态
+  final int shortSide = math.min(image.width, image.height);
+
+  // 计算在 UI 视角下，裁剪框的物理尺寸
+  int boxPhysicalWidth;
+  int boxPhysicalHeight;
+
+  if (params.isWideMode) {
+    boxPhysicalWidth = (shortSide * 0.9).toInt();
+    boxPhysicalHeight = (boxPhysicalWidth * (9 / 21)).toInt();
+  } else {
+    boxPhysicalWidth = (shortSide * 0.8).toInt();
+    boxPhysicalHeight = (boxPhysicalWidth * (3 / 4)).toInt();
+  }
+
+  // 映射回真实的像素坐标系
   int cropWidth;
   int cropHeight;
 
-  if (params.isWideMode) {
-    // 宽幅模式：物理照片宽度的 90%，比例 21:9
-    cropWidth = (image.width * 0.9).toInt();
-    cropHeight = (cropWidth * (9 / 21)).toInt();
+  if (image.width > image.height) {
+    // 图像在内存中是躺着的（未被正确旋转的横向传感器数据）
+    // 此时图像的 X 轴（width）对应手机的垂直高度，Y 轴对应水平宽度
+    cropWidth = boxPhysicalHeight;
+    cropHeight = boxPhysicalWidth;
   } else {
-    // 方块模式：物理照片宽度的 80%，比例 4:3
-    cropWidth = (image.width * 0.8).toInt();
-    cropHeight = (cropWidth * (3 / 4)).toInt();
+    // 图像是正常的竖屏状态
+    cropWidth = boxPhysicalWidth;
+    cropHeight = boxPhysicalHeight;
   }
 
-  debugPrint('>>> 裁剪尺寸: cropWidth=$cropWidth, cropHeight=$cropHeight');
+  debugPrint('>>> 后台裁剪: isWideMode=${params.isWideMode}, image=${image.width}x${image.height}, crop=${cropWidth}x$cropHeight');
 
   // 计算中心点偏移量 (保证居中裁剪)
   int startX = (image.width - cropWidth) ~/ 2;
   int startY = (image.height - cropHeight) ~/ 2;
 
   // 边界安全检查
-  if (startX < 0) startX = 0;
-  if (startY < 0) startY = 0;
-  if (cropWidth + startX > image.width) cropWidth = image.width - startX;
-  if (cropHeight + startY > image.height) cropHeight = image.height - startY;
+  startX = math.max(0, startX);
+  startY = math.max(0, startY);
+  cropWidth = math.min(cropWidth, image.width - startX);
+  cropHeight = math.min(cropHeight, image.height - startY);
 
-  // 执行安全裁剪
+  // 执行裁剪
   final cropped = img.copyCrop(
     image,
     x: startX,
@@ -202,10 +222,11 @@ class _CameraScanPageState extends State<CameraScanPage> {
       final inputImage = InputImage.fromFilePath(croppedPath);
       final recognizedText = await _textRecognizer.processImage(inputImage);
 
+      // 【修复 2】千万别删！把原文件保留下来给 UI 展示，所见即所得。
       // 清理临时文件
-      try {
-        await File(croppedPath).delete();
-      } catch (_) {}
+      // try {
+      //   await File(croppedPath).delete();
+      // } catch (_) {}
 
       if (!mounted) return;
 
@@ -492,9 +513,11 @@ class _CameraScanPageState extends State<CameraScanPage> {
                     borderRadius: BorderRadius.circular(8),
                     child: Image.file(
                       File(_capturedImage!.path),
-                      height: isPortrait ? 120 : 100,
+                      // 【修复 4】取消固定高度和 BoxFit.cover！
+                      // 改为 contain，让真实比例的裁剪图完整显示出来
+                      fit: BoxFit.contain, 
+                      height: isPortrait ? 180 : 140, // 放宽一点高度，容纳大方块
                       width: double.infinity,
-                      fit: BoxFit.cover,
                     ),
                   ),
                 if (_capturedImage != null) const SizedBox(height: 12),
