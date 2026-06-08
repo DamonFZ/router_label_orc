@@ -79,41 +79,50 @@ class _CropParams {
   });
 }
 
-/// 后台裁剪：Screen UI Coordinates → Physical Image Coordinates 绝对坐标映射
+/// 后台裁剪：Screen UI Coordinates → Physical Image Coordinates 智能坐标轴自适应
 /// 使用 compute 调用，必须为顶级静态同步函数
 String _cropImageInBackground(_CropParams params) {
   final bytes = File(params.imagePath).readAsBytesSync();
   var image = img.decodeImage(bytes);
   if (image == null) throw Exception('Failed to decode image');
 
-  // 1. 摆正基础方向
+  // 尝试纠正方向（成功或失败均不影响后续的自适应算法）
   image = img.bakeOrientation(image);
 
-  // 2. 彻底清除 EXIF 旋转标签，防止 Flutter 发生二次灵异旋转
-  image.exif = img.ExifData();
+  // 1. 智能侦测坐标系是否发生 90 度错位
+  bool isScreenPortrait = params.screenW < params.screenH;
+  bool isImagePortrait = image.width < image.height;
+  bool isSideways = isScreenPortrait != isImagePortrait;
 
-  // 3. 终极坐标系映射 (Screen UI Coordinates -> Physical Image Coordinates)
-  double imgW = image.width.toDouble();
-  double imgH = image.height.toDouble();
+  double scale;
+  int cropW;
+  int cropH;
 
-  // 计算 CameraPreview 填满屏幕时的实际缩放比例 (BoxFit.cover 原理)
-  double scale = math.max(params.screenW / imgW, params.screenH / imgH);
+  if (isSideways) {
+    // 坐标系错位：UI 的 Width 映射到图像的 Height，UI 的 Height 映射到图像的 Width
+    scale = math.max(params.screenW / image.height, params.screenH / image.width);
 
-  // 逆向推算 UI 绿框在真实高分辨率照片上的绝对物理像素尺寸
-  int cropW = (params.scanW / scale).round();
-  int cropH = (params.scanH / scale).round();
+    // 因为图像是躺着的，所以要在物理图像上切出 UI 上的宽，对应的是物理高度
+    cropW = (params.scanH / scale).round();
+    cropH = (params.scanW / scale).round();
+  } else {
+    // 坐标系正常对齐
+    scale = math.max(params.screenW / image.width, params.screenH / image.height);
+    cropW = (params.scanW / scale).round();
+    cropH = (params.scanH / scale).round();
+  }
 
-  // 边界安全检查，保证裁剪框不超出物理照片
+  // 边界安全检查
   cropW = math.min(cropW, image.width);
   cropH = math.min(cropH, image.height);
 
-  // 计算完美居中的裁剪起点
+  // 计算居中坐标
   int startX = ((image.width - cropW) / 2).round();
   int startY = ((image.height - cropH) / 2).round();
   startX = math.max(0, startX);
   startY = math.max(0, startY);
 
-  // 执行精准裁剪
+  // 执行裁剪
   final cropped = img.copyCrop(
     image,
     x: startX,
@@ -125,6 +134,8 @@ String _cropImageInBackground(_CropParams params) {
   // 保存为临时文件
   final tempDir = Directory.systemTemp;
   final tempFile = File('${tempDir.path}/ocr_crop_${DateTime.now().millisecondsSinceEpoch}.jpg');
+
+  // 必须保留原始 EXIF 写入，以便 Flutter 的 Image.file 能够像预览流一样正确旋转它
   tempFile.writeAsBytesSync(img.encodeJpg(cropped, quality: 95));
 
   return tempFile.path;
