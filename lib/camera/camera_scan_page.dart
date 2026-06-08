@@ -64,12 +64,10 @@ class ScanResult {
 class _CropParams {
   final String imagePath;
   final bool isWideMode;
-  final double photoAspect; // 真实照片的宽高比
 
   _CropParams({
     required this.imagePath,
     required this.isWideMode,
-    required this.photoAspect,
   });
 }
 
@@ -79,6 +77,8 @@ String _cropImageInBackground(_CropParams params) {
   final bytes = File(params.imagePath).readAsBytesSync();
   final image = img.decodeImage(bytes);
   if (image == null) throw Exception('Failed to decode image');
+
+  debugPrint('>>> 后台裁剪开始: isWideMode=${params.isWideMode}, image=${image.width}x${image.height}');
 
   int cropWidth;
   int cropHeight;
@@ -92,6 +92,8 @@ String _cropImageInBackground(_CropParams params) {
     cropWidth = (image.width * 0.8).toInt();
     cropHeight = (cropWidth * (3 / 4)).toInt();
   }
+
+  debugPrint('>>> 裁剪尺寸: cropWidth=$cropWidth, cropHeight=$cropHeight');
 
   // 计算中心点偏移量 (保证居中裁剪)
   int startX = (image.width - cropWidth) ~/ 2;
@@ -189,17 +191,11 @@ class _CameraScanPageState extends State<CameraScanPage> {
       // 2. 高清拍照
       final XFile image = await _controller!.takePicture();
 
-      // 获取真实照片分辨率比例
-      final imgBytes = await image.readAsBytes();
-      final decoded = img.decodeImage(imgBytes);
-      if (decoded == null) throw Exception('Failed to decode captured image');
-      final photoAspect = decoded.width / decoded.height;
-
       // 3. 后台裁剪（compute 中执行图像解码和裁剪，不阻塞 UI）
+      debugPrint('>>> 拍照模式: isWideMode=$_isWideMode');
       final croppedPath = await compute(_cropImageInBackground, _CropParams(
         imagePath: image.path,
         isWideMode: _isWideMode,
-        photoAspect: photoAspect,
       ));
 
       // 4. 主线程 OCR 识别（ML Kit 依赖 platform channel，必须在主线程）
