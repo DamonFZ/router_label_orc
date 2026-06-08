@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
@@ -61,63 +62,64 @@ class ScanResult {
 }
 
 /// 裁剪参数，用于 compute 后台线程（必须可序列化）
+/// 包含屏幕 UI 坐标到物理照片坐标的映射信息
 class _CropParams {
   final String imagePath;
-  final bool isWideMode;
+  final double screenW;
+  final double screenH;
+  final double scanW;
+  final double scanH;
 
   _CropParams({
     required this.imagePath,
-    required this.isWideMode,
+    required this.screenW,
+    required this.screenH,
+    required this.scanW,
+    required this.scanH,
   });
 }
 
-/// 后台裁剪：根据 isWideMode 状态从照片中心裁剪出 ROI 区域
+/// 后台裁剪：Screen UI Coordinates → Physical Image Coordinates 绝对坐标映射
 /// 使用 compute 调用，必须为顶级静态同步函数
-/// 严格按 UI 比例裁剪，无任何坐标轴对调
 String _cropImageInBackground(_CropParams params) {
   final bytes = File(params.imagePath).readAsBytesSync();
   var image = img.decodeImage(bytes);
   if (image == null) throw Exception('Failed to decode image');
 
-  // 摆正基础方向
+  // 1. 摆正基础方向
   image = img.bakeOrientation(image);
 
-  debugPrint('>>> 后台裁剪开始: isWideMode=${params.isWideMode}, 原始尺寸=${image.width}x${image.height}');
+  // 2. 彻底清除 EXIF 旋转标签，防止 Flutter 发生二次灵异旋转
+  image.exif = img.ExifData();
 
-  int cropWidth;
-  int cropHeight;
+  // 3. 终极坐标系映射 (Screen UI Coordinates -> Physical Image Coordinates)
+  double imgW = image.width.toDouble();
+  double imgH = image.height.toDouble();
 
-  // 核心修复：严禁任何 if-else 的坐标轴对调！
-  // 无论如何，取景框在物理上都是横向矩形（宽 > 高），必须严格按此比例切图
-  if (params.isWideMode) {
-    // 宽幅模式：取图片宽度的 90%，高度严格按照 21:9 比例计算
-    cropWidth = (image.width * 0.9).toInt();
-    cropHeight = (cropWidth * (9 / 21)).toInt();
-  } else {
-    // 方块模式：取图片宽度的 80%，高度严格按照 4:3 比例计算
-    cropWidth = (image.width * 0.8).toInt();
-    cropHeight = (cropWidth * (3 / 4)).toInt();
-  }
+  // 计算 CameraPreview 填满屏幕时的实际缩放比例 (BoxFit.cover 原理)
+  double scale = math.max(params.screenW / imgW, params.screenH / imgH);
 
-  debugPrint('>>> 绝对锁定裁剪尺寸: 宽=$cropWidth, 高=$cropHeight');
+  // 逆向推算 UI 绿框在真实高分辨率照片上的绝对物理像素尺寸
+  int cropW = (params.scanW / scale).round();
+  int cropH = (params.scanH / scale).round();
 
-  // 计算中心点偏移量 (保证居中裁剪)
-  int startX = (image.width - cropWidth) ~/ 2;
-  int startY = (image.height - cropHeight) ~/ 2;
+  // 边界安全检查，保证裁剪框不超出物理照片
+  cropW = math.min(cropW, image.width);
+  cropH = math.min(cropH, image.height);
 
-  // 边界安全检查
-  if (startX < 0) startX = 0;
-  if (startY < 0) startY = 0;
-  if (cropWidth + startX > image.width) cropWidth = image.width - startX;
-  if (cropHeight + startY > image.height) cropHeight = image.height - startY;
+  // 计算完美居中的裁剪起点
+  int startX = ((image.width - cropW) / 2).round();
+  int startY = ((image.height - cropH) / 2).round();
+  startX = math.max(0, startX);
+  startY = math.max(0, startY);
 
-  // 执行居中安全裁剪
+  // 执行精准裁剪
   final cropped = img.copyCrop(
     image,
     x: startX,
     y: startY,
-    width: cropWidth,
-    height: cropHeight,
+    width: cropW,
+    height: cropH,
   );
 
   // 保存为临时文件
@@ -185,6 +187,12 @@ class _CameraScanPageState extends State<CameraScanPage> {
   Future<void> _captureAndRecognize() async {
     if (_isProcessing || _controller == null || !_controller!.value.isInitialized) return;
 
+    // 新增：动态计算当前的屏幕尺寸和 UI 取景框尺寸
+    final screenW = MediaQuery.of(context).size.width;
+    final screenH = MediaQuery.of(context).size.height;
+    final double scanW = _isWideMode ? screenW * 0.90 : screenW * 0.80;
+    final double scanH = _isWideMode ? scanW * (9 / 21) : scanW * (3 / 4);
+
     setState(() {
       _isProcessing = true;
     });
@@ -197,11 +205,13 @@ class _CameraScanPageState extends State<CameraScanPage> {
       // 2. 高清拍照
       final XFile image = await _controller!.takePicture();
 
-      // 3. 后台裁剪（compute 中执行图像解码和裁剪，不阻塞 UI）
-      debugPrint('>>> 拍照模式: isWideMode=$_isWideMode');
+      // 3. 后台裁剪（传入绝对坐标体系）
       final croppedPath = await compute(_cropImageInBackground, _CropParams(
         imagePath: image.path,
-        isWideMode: _isWideMode,
+        screenW: screenW,
+        screenH: screenH,
+        scanW: scanW,
+        scanH: scanH,
       ));
 
       // 4. 主线程 OCR 识别（ML Kit 依赖 platform channel，必须在主线程）
