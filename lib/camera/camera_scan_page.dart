@@ -77,32 +77,40 @@ class _CropParams {
 /// 使用 compute 调用，必须为顶级静态同步函数
 String _cropImageInBackground(_CropParams params) {
   final bytes = File(params.imagePath).readAsBytesSync();
-  final originalImage = img.decodeImage(bytes);
-  if (originalImage == null) throw Exception('Failed to decode image');
+  final image = img.decodeImage(bytes);
+  if (image == null) throw Exception('Failed to decode image');
 
-  final imgWidth = originalImage.width;
-  final imgHeight = originalImage.height;
+  int cropWidth;
+  int cropHeight;
 
-  // 计算裁剪框尺寸（以照片中心为基准）
-  double cropW, cropH;
   if (params.isWideMode) {
-    // 宽幅 21:9 — 框宽度 = 照片宽度 * 0.9，高度 = 宽度 * (9/21)
-    cropW = imgWidth * 0.9;
-    cropH = cropW * (9 / 21);
+    // 宽幅模式：物理照片宽度的 90%，比例 21:9
+    cropWidth = (image.width * 0.9).toInt();
+    cropHeight = (cropWidth * (9 / 21)).toInt();
   } else {
-    // 方块 4:3 — 框宽度 = 照片宽度 * 0.8，高度 = 宽度 * (3/4)
-    cropW = imgWidth * 0.8;
-    cropH = cropW * (3 / 4);
+    // 方块模式：物理照片宽度的 80%，比例 4:3
+    cropWidth = (image.width * 0.8).toInt();
+    cropHeight = (cropWidth * (3 / 4)).toInt();
   }
 
-  // 从中心点计算裁剪起始坐标
-  final startX = ((imgWidth - cropW) / 2).round();
-  final startY = ((imgHeight - cropH) / 2).round();
-  final cropWidth = cropW.round();
-  final cropHeight = cropH.round();
+  // 计算中心点偏移量 (保证居中裁剪)
+  int startX = (image.width - cropWidth) ~/ 2;
+  int startY = (image.height - cropHeight) ~/ 2;
 
-  final cropped = img.copyCrop(originalImage,
-      x: startX, y: startY, width: cropWidth, height: cropHeight);
+  // 边界安全检查
+  if (startX < 0) startX = 0;
+  if (startY < 0) startY = 0;
+  if (cropWidth + startX > image.width) cropWidth = image.width - startX;
+  if (cropHeight + startY > image.height) cropHeight = image.height - startY;
+
+  // 执行安全裁剪
+  final cropped = img.copyCrop(
+    image,
+    x: startX,
+    y: startY,
+    width: cropWidth,
+    height: cropHeight,
+  );
 
   // 保存为临时文件
   final tempDir = Directory.systemTemp;
