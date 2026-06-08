@@ -1,7 +1,6 @@
 import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'scan_frame_painter.dart';
 
@@ -20,8 +19,8 @@ class ScanResult {
   String? model;
   String? productionDate;
 
-  /// 触发条件：5 个字段中任意 _triggerThreshold 个匹配即可
-  static const _triggerThreshold = 2;
+  /// 触发条件：匹配到任意 1 个及以上字段即可（高清照片，阈值设为 1）
+  static const _triggerThreshold = 1;
   bool get isTrigger => matchCount >= _triggerThreshold;
 
   /// 成功匹配的字段数量
@@ -79,10 +78,6 @@ class _CameraScanPageState extends State<CameraScanPage> {
   final TextRecognizer _textRecognizer =
       TextRecognizer(script: TextRecognitionScript.latin);
 
-  // --- OCR throttle ---
-  bool _isBusy = false;
-  String _recognizedText = '';
-
   // --- Regex patterns (case-insensitive) ---
   final _macRegex = RegExp(r'([0-9A-F]{2}[:-]){5}[0-9A-F]{2}', caseSensitive: false);
   final _ponSnRegex = RegExp(r'(?:XG-PON|GPON|PON)?\s*SN[\s:：]*([A-Z0-9]{12,16})', caseSensitive: false);
@@ -90,21 +85,13 @@ class _CameraScanPageState extends State<CameraScanPage> {
   final _productionDateRegex = RegExp(r'20[1-3]\d[-/.]?(?:0[1-9]|1[0-2])[-/.]?(?:0[1-9]|[12]\d|3[01])');
   final _modelRegex = RegExp(r'[A-Z0-9\-+/]{5,20}', caseSensitive: false);
 
-  // --- Debounce ---
-  ScanResult? _lastResult;
-  int _stabilityCount = 0;
-  static const _requiredStability = 3;
-
-  // --- Capture / Confirm state machine ---
-  bool _isProcessing = false; // 拦截后续帧处理
-  bool _showConfirmDialog = false; // 是否展示确认面板
+  // --- State machine ---
+  bool _isProcessing = false;
+  bool _showConfirmDialog = false;
   XFile? _capturedImage;
   ScanResult? _finalResult;
 
   final _scaffoldKey = GlobalKey<ScaffoldMessengerState>();
-
-  /// 当前设备物理方向（用于 InputImage 旋转计算）
-  DeviceOrientation? _currentOrientation;
 
   @override
   void initState() {
@@ -114,7 +101,6 @@ class _CameraScanPageState extends State<CameraScanPage> {
 
   @override
   void dispose() {
-    _controller?.stopImageStream();
     _controller?.dispose();
     _textRecognizer.close();
     super.dispose();
@@ -131,55 +117,78 @@ class _CameraScanPageState extends State<CameraScanPage> {
       rearCamera,
       ResolutionPreset.high,
       enableAudio: false,
-      imageFormatGroup: Platform.isAndroid
-          ? ImageFormatGroup.nv21
-          : ImageFormatGroup.bgra8888,
     );
 
     _initializeControllerFuture = _controller!.initialize().then((_) {
       if (!mounted) return;
       _controller!.setFlashMode(FlashMode.off);
-      _startImageStream();
       setState(() {});
     }).catchError((error) {
       debugPrint('Camera initialization failed: $error');
     });
   }
 
-  void _startImageStream() {
-    if (_controller == null || !_controller!.value.isInitialized) return;
+  /// 拍照 + OCR 识别主流程
+  Future<void> _captureAndRecognize() async {
+    if (_isProcessing || _controller == null || !_controller!.value.isInitialized) return;
 
-    _controller!.startImageStream((CameraImage image) {
-      if (_isBusy || _isProcessing) return;
-      _isBusy = true;
-      _processImage(image);
+    setState(() {
+      _isProcessing = true;
     });
-  }
 
-  Future<void> _processImage(CameraImage image) async {
     try {
-      final inputImage = _inputImageFromCameraImage(image);
-      if (inputImage == null) {
-        _isBusy = false;
-        return;
-      }
+      // 1. 高清拍照
+      final XFile image = await _controller!.takePicture();
 
+      // 2. 转换为 ML Kit 格式
+      final inputImage = InputImage.fromFilePath(image.path);
+
+      // 3. OCR 识别
       final RecognizedText recognizedText =
           await _textRecognizer.processImage(inputImage);
 
       if (!mounted) return;
 
       final text = recognizedText.text;
-      setState(() {
-        _recognizedText = text;
-      });
+      final result = _extractData(text);
 
-      final currentResult = _extractData(text);
-      _applyDebounce(currentResult);
+      // 4. 判定
+      if (result.isTrigger) {
+        // 成功：弹出确认面板
+        _capturedImage = image;
+        _finalResult = result;
+        await _controller!.pausePreview();
+
+        if (mounted) {
+          setState(() {
+            _showConfirmDialog = true;
+            _isProcessing = false;
+          });
+        }
+      } else {
+        // 失败：提示重试
+        if (mounted) {
+          setState(() {
+            _isProcessing = false;
+          });
+          _scaffoldKey.currentState?.showSnackBar(
+            const SnackBar(
+              content: Text('未能识别到有效标签信息，请对准后重试'),
+              duration: Duration(seconds: 2),
+            ),
+          );
+        }
+      }
     } catch (e) {
-      debugPrint('OCR processing error: $e');
-    } finally {
-      _isBusy = false;
+      debugPrint('Capture/OCR error: $e');
+      if (mounted) {
+        setState(() {
+          _isProcessing = false;
+        });
+        _scaffoldKey.currentState?.showSnackBar(
+          SnackBar(content: Text('识别失败：$e')),
+        );
+      }
     }
   }
 
@@ -205,7 +214,6 @@ class _CameraScanPageState extends State<CameraScanPage> {
       if (value != null && value.isNotEmpty) {
         result.ponSn = value;
         usedStrings.add(value);
-        // Remove PON SN from text before matching normal SN
         text = text.replaceAll(RegExp(RegExp.escape(ponMatch.group(0)!), caseSensitive: false), '');
       }
     }
@@ -251,70 +259,12 @@ class _CameraScanPageState extends State<CameraScanPage> {
     return result;
   }
 
-  void _applyDebounce(ScanResult currentResult) {
-    // 未满足触发条件或正在处理中，重置
-    if (!currentResult.isTrigger || _isProcessing) {
-      _lastResult = null;
-      _stabilityCount = 0;
-      return;
-    }
-
-    if (currentResult == _lastResult) {
-      _stabilityCount++;
-      if (_stabilityCount >= _requiredStability) {
-        _onCaptureSuccess(currentResult);
-      }
-    } else {
-      _lastResult = currentResult;
-      _stabilityCount = 1;
-    }
-  }
-
-  /// 识别成功后的严格异步顺序：
-  /// 1. isProcessing = true 拦截帧
-  /// 2. stopImageStream
-  /// 3. takePicture
-  /// 4. pausePreview
-  /// 5. setState 切换到确认面板
-  Future<void> _onCaptureSuccess(ScanResult result) async {
-    _isProcessing = true;
-
-    // Step 1: 停止图像流
-    await _controller?.stopImageStream();
-
-    // Step 2: 高清拍照
-    XFile? image;
-    try {
-      image = await _controller!.takePicture();
-    } catch (e) {
-      debugPrint('Failed to capture image: $e');
-    }
-
-    // Step 3: 冻结预览
-    try {
-      await _controller!.pausePreview();
-    } catch (e) {
-      debugPrint('Failed to pause preview: $e');
-    }
-
-    // Step 4: 保存数据，切换状态
-    _capturedImage = image;
-    _finalResult = result;
-
-    if (mounted) {
-      setState(() {
-        _showConfirmDialog = true;
-      });
-    }
-  }
-
-  /// 重试：清空数据 -> 恢复预览 -> 重新开流
+  /// 重试：清空数据 -> 恢复预览
   Future<void> _retryScan() async {
     _capturedImage = null;
     _finalResult = null;
-    _lastResult = null;
-    _stabilityCount = 0;
     _showConfirmDialog = false;
+    _isProcessing = false;
 
     try {
       await _controller?.resumePreview();
@@ -322,11 +272,8 @@ class _CameraScanPageState extends State<CameraScanPage> {
       debugPrint('Failed to resume preview: $e');
     }
 
-    _isProcessing = false;
-
     if (mounted) {
       setState(() {});
-      _startImageStream();
     }
   }
 
@@ -351,55 +298,6 @@ class _CameraScanPageState extends State<CameraScanPage> {
     // TODO: 后续在此处调用数据库 API
   }
 
-  InputImage? _inputImageFromCameraImage(CameraImage image) {
-    final camera = _controller!.description;
-    final sensorOrientation = camera.sensorOrientation;
-
-    InputImageRotation? rotation;
-    if (Platform.isIOS) {
-      rotation = InputImageRotationValue.fromRawValue(sensorOrientation);
-    } else if (Platform.isAndroid) {
-      final orientation = _currentOrientation ?? _controller!.value.deviceOrientation;
-      var rotationCompensation = _orientations[orientation];
-      if (rotationCompensation == null) return null;
-      if (camera.lensDirection == CameraLensDirection.front) {
-        rotationCompensation = (sensorOrientation + rotationCompensation) % 360;
-      } else {
-        rotationCompensation =
-            (sensorOrientation - rotationCompensation + 360) % 360;
-      }
-      rotation = InputImageRotationValue.fromRawValue(rotationCompensation);
-    }
-    if (rotation == null) return null;
-
-    final format = InputImageFormatValue.fromRawValue(image.format.raw);
-    if (format == null ||
-        (Platform.isAndroid && format != InputImageFormat.nv21) ||
-        (Platform.isIOS && format != InputImageFormat.bgra8888)) {
-      return null;
-    }
-
-    if (image.planes.length != 1) return null;
-    final plane = image.planes.first;
-
-    return InputImage.fromBytes(
-      bytes: plane.bytes,
-      metadata: InputImageMetadata(
-        size: Size(image.width.toDouble(), image.height.toDouble()),
-        rotation: rotation,
-        format: format,
-        bytesPerRow: plane.bytesPerRow,
-      ),
-    );
-  }
-
-  final Map<DeviceOrientation, int> _orientations = {
-    DeviceOrientation.portraitUp: 0,
-    DeviceOrientation.landscapeLeft: 90,
-    DeviceOrientation.portraitDown: 180,
-    DeviceOrientation.landscapeRight: 270,
-  };
-
   @override
   Widget build(BuildContext context) {
     return ScaffoldMessenger(
@@ -414,9 +312,6 @@ class _CameraScanPageState extends State<CameraScanPage> {
               return OrientationBuilder(
                 builder: (context, orientation) {
                   final isPortrait = orientation == Orientation.portrait;
-                  _currentOrientation = isPortrait
-                      ? DeviceOrientation.portraitUp
-                      : DeviceOrientation.landscapeLeft;
                   final width = MediaQuery.of(context).size.width;
                   final height = MediaQuery.of(context).size.height;
 
@@ -424,106 +319,91 @@ class _CameraScanPageState extends State<CameraScanPage> {
                   final scanWidth = isPortrait ? width * 0.90 : width * 0.70;
                   final scanHeight =
                       isPortrait ? scanWidth * 0.40 : height * 0.60;
-
-                  final cameraWidth = width;
-                  final cameraHeight =
-                      isPortrait ? height * 0.55 : height * 0.70;
                   final scanRect = Rect.fromCenter(
-                    center: Offset(cameraWidth / 2, cameraHeight / 2),
+                    center: Offset(width / 2, height / 2),
                     width: scanWidth,
                     height: scanHeight,
                   );
 
-                  final lines = _recognizedText.isEmpty
-                      ? <String>[]
-                      : _recognizedText
-                          .split('\n')
-                          .where((l) => l.trim().isNotEmpty)
-                          .toList();
-
                   return Stack(
                     children: [
-                      // Background: camera preview + scan frame
-                      Column(
-                        children: [
-                          SizedBox(
-                            height: cameraHeight,
-                            width: cameraWidth,
-                            child: Stack(
+                      // Full-screen camera preview
+                      Positioned.fill(child: CameraPreview(_controller!)),
+
+                      // Scan frame overlay
+                      CustomPaint(
+                        painter: ScanFramePainter(scanRect: scanRect),
+                        size: Size(width, height),
+                      ),
+
+                      // Shutter button (bottom center)
+                      Positioned(
+                        bottom: isPortrait ? 40 : 20,
+                        left: 0,
+                        right: 0,
+                        child: Center(
+                          child: GestureDetector(
+                            onTap: _isProcessing ? null : _captureAndRecognize,
+                            child: Container(
+                              width: 72,
+                              height: 72,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: _isProcessing
+                                    ? Colors.grey
+                                    : Colors.white,
+                                border: Border.all(
+                                  color: _isProcessing
+                                      ? Colors.grey.shade400
+                                      : Colors.green,
+                                  width: 4,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.3),
+                                    blurRadius: 8,
+                                    spreadRadius: 2,
+                                  ),
+                                ],
+                              ),
+                              child: Icon(
+                                Icons.camera_alt,
+                                size: 36,
+                                color: _isProcessing
+                                    ? Colors.white
+                                    : Colors.green.shade700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+
+                      // Loading overlay
+                      if (_isProcessing)
+                        Container(
+                          color: Colors.black54,
+                          child: const Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                Positioned.fill(
-                                    child: CameraPreview(_controller!)),
-                                CustomPaint(
-                                  painter: ScanFramePainter(scanRect: scanRect),
-                                  size: Size(cameraWidth, cameraHeight),
+                                CircularProgressIndicator(
+                                  color: Colors.white,
+                                  strokeWidth: 3,
+                                ),
+                                SizedBox(height: 16),
+                                Text(
+                                  '识别中...',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 16,
+                                  ),
                                 ),
                               ],
                             ),
                           ),
-                          Expanded(
-                            child: Container(
-                              color: Colors.grey[100],
-                              padding: const EdgeInsets.all(12),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      const Text(
-                                        '识别结果',
-                                        style: TextStyle(
-                                          fontSize: 16,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                      const Spacer(),
-                                      if (_stabilityCount > 0 &&
-                                          !_showConfirmDialog)
-                                        Text(
-                                          '稳定性: $_stabilityCount/$_requiredStability',
-                                          style: TextStyle(
-                                            color: _stabilityCount >=
-                                                    _requiredStability
-                                                ? Colors.green
-                                                : Colors.orange,
-                                            fontSize: 12,
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Expanded(
-                                    child: lines.isEmpty
-                                        ? const Center(
-                                            child: Text(
-                                              '请将文字对准扫描框',
-                                              style: TextStyle(
-                                                  color: Colors.grey),
-                                            ),
-                                          )
-                                        : ListView.builder(
-                                            itemCount: lines.length,
-                                            itemBuilder: (context, index) {
-                                              return Padding(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                        vertical: 2),
-                                                child: Text(
-                                                  lines[index],
-                                                  style: const TextStyle(
-                                                      fontSize: 14),
-                                                ),
-                                              );
-                                            },
-                                          ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      // Overlay: confirm panel
+                        ),
+
+                      // Confirm panel
                       if (_showConfirmDialog) _buildConfirmPanel(),
                     ],
                   );
@@ -604,7 +484,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
                   children: [
                     Expanded(
                       child: OutlinedButton.icon(
-                        onPressed: _retryScan,
+                        onPressed: _isProcessing ? null : _retryScan,
                         icon: const Icon(Icons.refresh),
                         label: const Text('重试'),
                         style: OutlinedButton.styleFrom(
@@ -615,7 +495,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
                     const SizedBox(width: 12),
                     Expanded(
                       child: FilledButton.icon(
-                        onPressed: _confirmResult,
+                        onPressed: _isProcessing ? null : _confirmResult,
                         icon: const Icon(Icons.check),
                         label: const Text('确认'),
                         style: FilledButton.styleFrom(
