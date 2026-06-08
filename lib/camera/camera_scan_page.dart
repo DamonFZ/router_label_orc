@@ -15,52 +15,38 @@ class CameraScanPage extends StatefulWidget {
 /// Structured data extracted from OCR
 class ScanResult {
   String? mac;
-  String? cmiitId;
-  String? ssid;
-  String? gponSn;
-  String? deviceId;
+  String? ponSn;
+  String? sn;
+  String? model;
+  String? productionDate;
 
-  /// 触发条件：5 个字段中任意 2 个匹配即可
-  bool get isTrigger => matchCount >= 2;
+  /// 触发条件：5 个字段中任意 _triggerThreshold 个匹配即可
+  static const _triggerThreshold = 2;
+  bool get isTrigger => matchCount >= _triggerThreshold;
 
   /// 成功匹配的字段数量
   int get matchCount {
     int count = 0;
     if (mac != null) count++;
-    if (cmiitId != null) count++;
-    if (ssid != null) count++;
-    if (gponSn != null) count++;
-    if (deviceId != null) count++;
+    if (ponSn != null) count++;
+    if (sn != null) count++;
+    if (model != null) count++;
+    if (productionDate != null) count++;
     return count;
   }
-
-  /// 展示用的字段列表（包含标签和值）
-  List<MapEntry<String, String?>> get fields => [
-        const MapEntry('MAC', null), // placeholder, value set below
-        const MapEntry('CMIIT ID', null),
-        const MapEntry('SSID', null),
-        const MapEntry('GPON SN', null),
-        const MapEntry('设备标识号', null),
-      ];
-
-  String? getMac() => mac;
-  String? getCmiitId() => cmiitId;
-  String? getSsid() => ssid;
-  String? getGponSn() => gponSn;
-  String? getDeviceId() => deviceId;
 
   String? getFieldByIndex(int index) {
     switch (index) {
       case 0:
-        return mac;
+        return model;
       case 1:
-        return cmiitId;
+        return sn;
       case 2:
-        return ssid;
+        return ponSn;
       case 3:
-        return gponSn;
+        return mac;
       case 4:
-        return deviceId;
+        return productionDate;
       default:
         return null;
     }
@@ -70,19 +56,19 @@ class ScanResult {
   bool operator ==(Object other) {
     if (other is! ScanResult) return false;
     return mac == other.mac &&
-        cmiitId == other.cmiitId &&
-        ssid == other.ssid &&
-        gponSn == other.gponSn &&
-        deviceId == other.deviceId;
+        ponSn == other.ponSn &&
+        sn == other.sn &&
+        model == other.model &&
+        productionDate == other.productionDate;
   }
 
   @override
   int get hashCode => Object.hash(
         mac ?? '',
-        cmiitId ?? '',
-        ssid ?? '',
-        gponSn ?? '',
-        deviceId ?? '',
+        ponSn ?? '',
+        sn ?? '',
+        model ?? '',
+        productionDate ?? '',
       );
 }
 
@@ -97,12 +83,12 @@ class _CameraScanPageState extends State<CameraScanPage> {
   bool _isBusy = false;
   String _recognizedText = '';
 
-  // --- Regex patterns ---
-  final _macRegex = RegExp(r'[0-9A-F]{2}[:-][0-9A-F]{2}[:-][0-9A-F]{2}[:-][0-9A-F]{2}[:-][0-9A-F]{2}[:-][0-9A-F]{2}');
-  final _cmiitRegex = RegExp(r'20\d{2}[A-Z]{2}\d{4,}');
-  final _ssidRegex = RegExp(r'(CMCC|ChinaNet)-[a-zA-Z0-9]+');
-  final _gponSnRegex = RegExp(r'\b[A-Z]{4}[A-Z0-9]{8}\b');
-  final _deviceIdRegex = RegExp(r'\b[A-Z0-9]{16,24}\b');
+  // --- Regex patterns (case-insensitive) ---
+  final _macRegex = RegExp(r'([0-9A-F]{2}[:-]){5}[0-9A-F]{2}', caseSensitive: false);
+  final _ponSnRegex = RegExp(r'(?:XG-PON|GPON|PON)?\s*SN[\s:：]*([A-Z0-9]{12,16})', caseSensitive: false);
+  final _normalSnRegex = RegExp(r'\b(?:SN|S/N)[\s:：]*([A-Z0-9]{10,20})\b', caseSensitive: false);
+  final _productionDateRegex = RegExp(r'20[1-3]\d[-/.]?(?:0[1-9]|1[0-2])[-/.]?(?:0[1-9]|[12]\d|3[01])');
+  final _modelRegex = RegExp(r'[A-Z0-9\-+/]{5,20}', caseSensitive: false);
 
   // --- Debounce ---
   ScanResult? _lastResult;
@@ -199,57 +185,66 @@ class _CameraScanPageState extends State<CameraScanPage> {
 
   ScanResult _extractData(String text) {
     final result = ScanResult();
+    final usedStrings = <String>{};
 
-    // Collect all potential matches to filter out duplicates / substrings
-    final macMatches = <String>{};
-    final deviceIdMatches = <String>{};
-
-    // MAC address
+    // 1. MAC address
     for (final match in _macRegex.allMatches(text)) {
       final value = match.group(0)?.toUpperCase();
-      if (value != null && value.isNotEmpty) macMatches.add(value);
+      if (value != null && value.isNotEmpty) {
+        result.mac = value;
+        usedStrings.add(value);
+        usedStrings.add(value.replaceAll(RegExp(r'[:-]'), ''));
+        break;
+      }
     }
 
-    // Device ID (16-24 chars) — exclude MAC addresses and shorter substrings
-    for (final match in _deviceIdRegex.allMatches(text)) {
-      final value = match.group(0);
-      if (value == null) continue;
-      // Skip if this matches any MAC address (remove colons/dashes)
-      final normalizedMac = value.replaceAll(RegExp(r'[:-]'), '');
-      bool isMac = false;
-      for (final mac in macMatches) {
-        if (mac.replaceAll(RegExp(r'[:-]'), '') == normalizedMac) {
-          isMac = true;
+    // 2. PON SN (must match first, capture group 1)
+    final ponMatch = _ponSnRegex.firstMatch(text);
+    if (ponMatch != null) {
+      final value = ponMatch.group(1)?.toUpperCase();
+      if (value != null && value.isNotEmpty) {
+        result.ponSn = value;
+        usedStrings.add(value);
+        // Remove PON SN from text before matching normal SN
+        text = text.replaceAll(RegExp(RegExp.escape(ponMatch.group(0)!), caseSensitive: false), '');
+      }
+    }
+
+    // 3. Normal SN (after PON SN removal, capture group 1)
+    final snMatch = _normalSnRegex.firstMatch(text);
+    if (snMatch != null) {
+      final value = snMatch.group(1)?.toUpperCase();
+      if (value != null && value.isNotEmpty) {
+        result.sn = value;
+        usedStrings.add(value);
+      }
+    }
+
+    // 4. Production date
+    final dateMatch = _productionDateRegex.firstMatch(text);
+    if (dateMatch != null) {
+      final value = dateMatch.group(0);
+      if (value != null && value.isNotEmpty) {
+        result.productionDate = value;
+        usedStrings.add(value);
+      }
+    }
+
+    // 5. Model — scan all text, exclude already-identified strings
+    for (final match in _modelRegex.allMatches(text)) {
+      final candidate = match.group(0);
+      if (candidate == null) continue;
+      final upper = candidate.toUpperCase();
+      bool isUsed = false;
+      for (final used in usedStrings) {
+        if (used == upper || used.contains(upper)) {
+          isUsed = true;
           break;
         }
       }
-      if (!isMac) {
-        deviceIdMatches.add(value);
-      }
-    }
-
-    result.mac = macMatches.isNotEmpty ? macMatches.first : null;
-    result.deviceId = deviceIdMatches.isNotEmpty ? deviceIdMatches.first : null;
-
-    // CMIIT ID
-    final cmiitMatch = _cmiitRegex.firstMatch(text);
-    if (cmiitMatch != null) {
-      result.cmiitId = cmiitMatch.group(0);
-    }
-
-    // SSID
-    final ssidMatch = _ssidRegex.firstMatch(text);
-    if (ssidMatch != null) {
-      result.ssid = ssidMatch.group(0);
-    }
-
-    // GPON SN
-    final gponMatch = _gponSnRegex.firstMatch(text);
-    if (gponMatch != null) {
-      final value = gponMatch.group(0);
-      // Exclude if it's a substring of deviceId
-      if (result.deviceId == null || !result.deviceId!.contains(value!)) {
-        result.gponSn = value;
+      if (!isUsed) {
+        result.model = upper;
+        break;
       }
     }
 
@@ -338,11 +333,11 @@ class _CameraScanPageState extends State<CameraScanPage> {
   /// 确认：打印数据，提示用户
   void _confirmResult() {
     debugPrint('=== 确认识别结果 ===');
+    debugPrint('型号: ${_finalResult?.model ?? "未识别"}');
+    debugPrint('SN: ${_finalResult?.sn ?? "未识别"}');
+    debugPrint('PON SN: ${_finalResult?.ponSn ?? "未识别"}');
     debugPrint('MAC: ${_finalResult?.mac ?? "未识别"}');
-    debugPrint('CMIIT ID: ${_finalResult?.cmiitId ?? "未识别"}');
-    debugPrint('SSID: ${_finalResult?.ssid ?? "未识别"}');
-    debugPrint('GPON SN: ${_finalResult?.gponSn ?? "未识别"}');
-    debugPrint('设备标识号: ${_finalResult?.deviceId ?? "未识别"}');
+    debugPrint('生产日期: ${_finalResult?.productionDate ?? "未识别"}');
     debugPrint('图片路径: ${_capturedImage?.path ?? "无"}');
     debugPrint('====================');
 
@@ -638,7 +633,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
     );
   }
 
-  static const _fieldLabels = ['MAC', 'CMIIT ID', 'SSID', 'GPON SN', '设备标识号'];
+  static const _fieldLabels = ['型号', 'SN', 'PON SN', 'MAC', '生产日期'];
 
   List<Widget> _buildFieldRows() {
     if (_finalResult == null) return [];
