@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image/image.dart' as img;
+import 'ocr_parser.dart';
 import 'scan_frame_painter.dart';
 
 class CameraScanPage extends StatefulWidget {
@@ -15,19 +16,28 @@ class CameraScanPage extends StatefulWidget {
   State<CameraScanPage> createState() => _CameraScanPageState();
 }
 
-/// Structured data extracted from OCR
+/// Structured data extracted from OCR (wraps OcrParser output)
 class ScanResult {
-  String? mac;
-  String? ponSn;
-  String? sn;
-  String? model;
-  String? productionDate;
+  final Map<String, String> _raw;
 
-  /// 触发条件：匹配到任意 1 个及以上字段即可（高清照片，阈值设为 1）
+  ScanResult._(this._raw);
+
+  /// Factory: parse OCR text via OcrParser
+  factory ScanResult.fromText(String text) {
+    final parsed = OcrParser.parseRouterData(text);
+    return ScanResult._(parsed);
+  }
+
+  String? get mac => _raw['MAC'];
+  String? get ponSn => _raw['PON_SN'];
+  String? get sn => _raw['SN'];
+  String? get model => _raw['Model'];
+  String? get productionDate => _raw['Date'];
+
+  /// 触发条件：匹配到任意 1 个及以上字段即可
   static const _triggerThreshold = 1;
   bool get isTrigger => matchCount >= _triggerThreshold;
 
-  /// 成功匹配的字段数量
   int get matchCount {
     int count = 0;
     if (mac != null) count++;
@@ -38,41 +48,17 @@ class ScanResult {
     return count;
   }
 
+  /// 展示顺序：型号, SN, PON SN, MAC, 生产日期
+  static const _orderedKeys = ['Model', 'SN', 'PON_SN', 'MAC', 'Date'];
+  static const _fieldLabels = ['型号', 'SN', 'PON SN', 'MAC', '生产日期'];
+
   String? getFieldByIndex(int index) {
-    switch (index) {
-      case 0:
-        return model;
-      case 1:
-        return sn;
-      case 2:
-        return ponSn;
-      case 3:
-        return mac;
-      case 4:
-        return productionDate;
-      default:
-        return null;
-    }
+    if (index < 0 || index >= _orderedKeys.length) return null;
+    return _raw[_orderedKeys[index]];
   }
 
-  @override
-  bool operator ==(Object other) {
-    if (other is! ScanResult) return false;
-    return mac == other.mac &&
-        ponSn == other.ponSn &&
-        sn == other.sn &&
-        model == other.model &&
-        productionDate == other.productionDate;
-  }
-
-  @override
-  int get hashCode => Object.hash(
-        mac ?? '',
-        ponSn ?? '',
-        sn ?? '',
-        model ?? '',
-        productionDate ?? '',
-      );
+  int get fieldCount => _orderedKeys.length;
+  String getFieldLabel(int index) => _fieldLabels[index];
 }
 
 /// 裁剪参数，用于 compute 后台线程（必须可序列化）
@@ -133,14 +119,6 @@ class _CameraScanPageState extends State<CameraScanPage> {
 
   final TextRecognizer _textRecognizer =
       TextRecognizer(script: TextRecognitionScript.latin);
-
-  // --- Regex patterns (case-insensitive) ---
-  final _macRegex = RegExp(r'([0-9A-F]{2}[:-]){5}[0-9A-F]{2}', caseSensitive: false);
-  final _ponSnRegex = RegExp(r'(?:XG-PON|GPON|PON)?\s*SN[\s:：.,]*([A-Z0-9]{12,16})', caseSensitive: false);
-  final _normalSnRegex = RegExp(r'\b(?:SN|S/N)[\s:：.,]*([A-Z0-9]{10,20})\b', caseSensitive: false);
-  final _productionDateRegex = RegExp(r'20[1-3]\d[-/.]?(?:0[1-9]|1[0-2])[-/.]?(?:0[1-9]|[12]\d|3[01])');
-  // 强制排除纯数字，型号必须包含字母
-  final _modelRegex = RegExp(r'(?![0-9]+$)([A-Z0-9\-+/]{5,20})', caseSensitive: false);
 
   // --- State machine ---
   bool _isProcessing = false;
@@ -229,7 +207,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
 
       if (!mounted) return;
 
-      final result = _extractData(recognizedText.text);
+      final result = ScanResult.fromText(recognizedText.text);
 
       // 5. 判定
       if (result.isTrigger) {
@@ -267,73 +245,6 @@ class _CameraScanPageState extends State<CameraScanPage> {
         );
       }
     }
-  }
-
-  ScanResult _extractData(String text) {
-    final result = ScanResult();
-    final usedStrings = <String>{};
-
-    // 1. MAC address
-    for (final match in _macRegex.allMatches(text)) {
-      final value = match.group(0)?.toUpperCase();
-      if (value != null && value.isNotEmpty) {
-        result.mac = value;
-        usedStrings.add(value);
-        usedStrings.add(value.replaceAll(RegExp(r'[:-]'), ''));
-        break;
-      }
-    }
-
-    // 2. PON SN (must match first, capture group 1)
-    final ponMatch = _ponSnRegex.firstMatch(text);
-    if (ponMatch != null) {
-      final value = ponMatch.group(1)?.toUpperCase();
-      if (value != null && value.isNotEmpty) {
-        result.ponSn = value;
-        usedStrings.add(value);
-        text = text.replaceAll(RegExp(RegExp.escape(ponMatch.group(0)!), caseSensitive: false), '');
-      }
-    }
-
-    // 3. Normal SN (after PON SN removal, capture group 1)
-    final snMatch = _normalSnRegex.firstMatch(text);
-    if (snMatch != null) {
-      final value = snMatch.group(1)?.toUpperCase();
-      if (value != null && value.isNotEmpty) {
-        result.sn = value;
-        usedStrings.add(value);
-      }
-    }
-
-    // 4. Production date
-    final dateMatch = _productionDateRegex.firstMatch(text);
-    if (dateMatch != null) {
-      final value = dateMatch.group(0);
-      if (value != null && value.isNotEmpty) {
-        result.productionDate = value;
-        usedStrings.add(value);
-      }
-    }
-
-    // 5. Model — scan all text, exclude already-identified strings
-    for (final match in _modelRegex.allMatches(text)) {
-      final candidate = match.group(1);
-      if (candidate == null) continue;
-      final upper = candidate.toUpperCase();
-      bool isUsed = false;
-      for (final used in usedStrings) {
-        if (used == upper || used.contains(upper)) {
-          isUsed = true;
-          break;
-        }
-      }
-      if (!isUsed) {
-        result.model = upper;
-        break;
-      }
-    }
-
-    return result;
   }
 
   /// 重试：清空数据 -> 恢复预览
@@ -596,16 +507,18 @@ class _CameraScanPageState extends State<CameraScanPage> {
     );
   }
 
-  static const _fieldLabels = ['型号', 'SN', 'PON SN', 'MAC', '生产日期'];
-
   List<Widget> _buildFieldRows() {
-    if (_finalResult == null) return [];
-    return _fieldLabels.asMap().entries.map((entry) {
-      final value = _finalResult!.getFieldByIndex(entry.key);
+    final result = _finalResult;
+    if (result == null) return [];
+
+    final rows = <Widget>[];
+    for (int i = 0; i < result.fieldCount; i++) {
+      final value = result.getFieldByIndex(i);
+      final label = result.getFieldLabel(i);
       final displayValue = value != null ? '$value  (已识别)' : '未识别';
       final color = value != null ? Colors.green : Colors.grey;
       final fontWeight = value != null ? FontWeight.w600 : null;
-      return Padding(
+      rows.add(Padding(
         padding: const EdgeInsets.symmetric(vertical: 3),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -613,7 +526,7 @@ class _CameraScanPageState extends State<CameraScanPage> {
             SizedBox(
               width: 80,
               child: Text(
-                entry.value,
+                label,
                 style: const TextStyle(
                   fontWeight: FontWeight.bold,
                   fontSize: 13,
@@ -632,7 +545,8 @@ class _CameraScanPageState extends State<CameraScanPage> {
             ),
           ],
         ),
-      );
-    }).toList();
+      ));
+    }
+    return rows;
   }
 }
