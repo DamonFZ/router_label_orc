@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
@@ -64,23 +63,17 @@ class ScanResult {
 /// 裁剪参数，用于 compute 后台线程（必须可序列化）
 class _CropParams {
   final String imagePath;
-  final double scanRectRatioX;
-  final double scanRectRatioY;
-  final double scanRectRatioW;
-  final double scanRectRatioH;
-  final bool isPortrait;
+  final bool isWideMode;
+  final double photoAspect; // 真实照片的宽高比
 
   _CropParams({
     required this.imagePath,
-    required this.scanRectRatioX,
-    required this.scanRectRatioY,
-    required this.scanRectRatioW,
-    required this.scanRectRatioH,
-    required this.isPortrait,
+    required this.isWideMode,
+    required this.photoAspect,
   });
 }
 
-/// 后台裁剪：将拍照图像按 UI 扫描框比例裁剪出 ROI 区域
+/// 后台裁剪：根据 isWideMode 状态从照片中心裁剪出 ROI 区域
 /// 使用 compute 调用，必须为顶级静态同步函数
 String _cropImageInBackground(_CropParams params) {
   final bytes = File(params.imagePath).readAsBytesSync();
@@ -90,20 +83,26 @@ String _cropImageInBackground(_CropParams params) {
   final imgWidth = originalImage.width;
   final imgHeight = originalImage.height;
 
-  // 根据 UI 扫描框比例计算裁剪坐标
-  final x = (params.scanRectRatioX * imgWidth).round();
-  final y = (params.scanRectRatioY * imgHeight).round();
-  final w = (params.scanRectRatioW * imgWidth).round();
-  final h = (params.scanRectRatioH * imgHeight).round();
+  // 计算裁剪框尺寸（以照片中心为基准）
+  double cropW, cropH;
+  if (params.isWideMode) {
+    // 宽幅 21:9 — 框宽度 = 照片宽度 * 0.9，高度 = 宽度 * (9/21)
+    cropW = imgWidth * 0.9;
+    cropH = cropW * (9 / 21);
+  } else {
+    // 方块 4:3 — 框宽度 = 照片宽度 * 0.8，高度 = 宽度 * (3/4)
+    cropW = imgWidth * 0.8;
+    cropH = cropW * (3 / 4);
+  }
 
-  // 边界保护
-  final startX = math.max(0, x);
-  final startY = math.max(0, y);
-  final cropW = math.min(w, imgWidth - startX);
-  final cropH = math.min(h, imgHeight - startY);
+  // 从中心点计算裁剪起始坐标
+  final startX = ((imgWidth - cropW) / 2).round();
+  final startY = ((imgHeight - cropH) / 2).round();
+  final cropWidth = cropW.round();
+  final cropHeight = cropH.round();
 
   final cropped = img.copyCrop(originalImage,
-      x: startX, y: startY, width: cropW, height: cropH);
+      x: startX, y: startY, width: cropWidth, height: cropHeight);
 
   // 保存为临时文件
   final tempDir = Directory.systemTemp;
@@ -126,9 +125,8 @@ class _CameraScanPageState extends State<CameraScanPage> {
   XFile? _capturedImage;
   ScanResult? _finalResult;
 
-  // UI 扫描框比例（在 build 中计算，传给拍照裁剪逻辑）
-  double? _scanRatioX, _scanRatioY, _scanRatioW, _scanRatioH;
-  bool? _isPortrait;
+  // 扫描框模式切换
+  bool _isWideMode = true; // 默认宽幅 21:9
 
   final _scaffoldKey = GlobalKey<ScaffoldMessengerState>();
 
@@ -171,9 +169,6 @@ class _CameraScanPageState extends State<CameraScanPage> {
   Future<void> _captureAndRecognize() async {
     if (_isProcessing || _controller == null || !_controller!.value.isInitialized) return;
 
-    // 确保 UI 扫描框比例已计算
-    if (_scanRatioX == null || _scanRatioY == null) return;
-
     setState(() {
       _isProcessing = true;
     });
@@ -186,14 +181,17 @@ class _CameraScanPageState extends State<CameraScanPage> {
       // 2. 高清拍照
       final XFile image = await _controller!.takePicture();
 
+      // 获取真实照片分辨率比例
+      final imgBytes = await image.readAsBytes();
+      final decoded = img.decodeImage(imgBytes);
+      if (decoded == null) throw Exception('Failed to decode captured image');
+      final photoAspect = decoded.width / decoded.height;
+
       // 3. 后台裁剪（compute 中执行图像解码和裁剪，不阻塞 UI）
       final croppedPath = await compute(_cropImageInBackground, _CropParams(
         imagePath: image.path,
-        scanRectRatioX: _scanRatioX!,
-        scanRectRatioY: _scanRatioY!,
-        scanRectRatioW: _scanRatioW!,
-        scanRectRatioH: _scanRatioH!,
-        isPortrait: _isPortrait ?? true,
+        isWideMode: _isWideMode,
+        photoAspect: photoAspect,
       ));
 
       // 4. 主线程 OCR 识别（ML Kit 依赖 platform channel，必须在主线程）
@@ -303,21 +301,26 @@ class _CameraScanPageState extends State<CameraScanPage> {
                   final width = MediaQuery.of(context).size.width;
                   final height = MediaQuery.of(context).size.height;
 
-                  // 动态计算扫描框尺寸
-                  final scanW = portrait ? width * 0.90 : width * 0.70;
-                  final scanH = portrait ? scanW * 0.40 : height * 0.60;
+                  // 根据 isWideMode 动态计算扫描框尺寸
+                  final double scanW, scanH;
+                  final String modeLabel;
+                  if (_isWideMode) {
+                    // 宽幅 21:9 — 框宽度 = 屏幕宽度 90%，高度 = 宽度 × (9/21)
+                    scanW = width * 0.90;
+                    scanH = scanW * (9 / 21);
+                    modeLabel = '方块模式';
+                  } else {
+                    // 方块 4:3 — 框宽度 = 屏幕宽度 80%，高度 = 宽度 × (3/4)
+                    scanW = width * 0.80;
+                    scanH = scanW * (3 / 4);
+                    modeLabel = '宽幅模式';
+                  }
+
                   final scanRect = Rect.fromCenter(
                     center: Offset(width / 2, height / 2),
                     width: scanW,
                     height: scanH,
                   );
-
-                  // 保存扫描框比例，供拍照裁剪使用
-                  _scanRatioX = scanRect.left / width;
-                  _scanRatioY = scanRect.top / height;
-                  _scanRatioW = scanRect.width / width;
-                  _scanRatioH = scanRect.height / height;
-                  _isPortrait = portrait;
 
                   return Stack(
                     children: [
@@ -330,45 +333,76 @@ class _CameraScanPageState extends State<CameraScanPage> {
                         size: Size(width, height),
                       ),
 
-                      // Shutter button (bottom center)
+                      // Controls bar: shutter + mode toggle (bottom)
                       Positioned(
                         bottom: portrait ? 40 : 20,
                         left: 0,
                         right: 0,
-                        child: Center(
-                          child: GestureDetector(
-                            onTap: _isProcessing ? null : _captureAndRecognize,
-                            child: Container(
-                              width: 72,
-                              height: 72,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: _isProcessing
-                                    ? Colors.grey
-                                    : Colors.white,
-                                border: Border.all(
-                                  color: _isProcessing
-                                      ? Colors.grey.shade400
-                                      : Colors.green,
-                                  width: 4,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            // Mode toggle button (left side)
+                            OutlinedButton(
+                              onPressed: _isProcessing
+                                  ? null
+                                  : () => setState(() => _isWideMode = !_isWideMode),
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 8),
+                                side: BorderSide(
+                                  color: _isWideMode
+                                      ? Colors.green
+                                      : Colors.blueAccent,
+                                  width: 2,
                                 ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.3),
-                                    blurRadius: 8,
-                                    spreadRadius: 2,
-                                  ),
-                                ],
+                                backgroundColor: Colors.black26,
                               ),
-                              child: Icon(
-                                Icons.camera_alt,
-                                size: 36,
-                                color: _isProcessing
-                                    ? Colors.white
-                                    : Colors.green.shade700,
+                              child: Text(
+                                modeLabel,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
-                          ),
+                            const SizedBox(width: 24),
+
+                            // Shutter button (center)
+                            GestureDetector(
+                              onTap: _isProcessing ? null : _captureAndRecognize,
+                              child: Container(
+                                width: 72,
+                                height: 72,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: _isProcessing
+                                      ? Colors.grey
+                                      : Colors.white,
+                                  border: Border.all(
+                                    color: _isProcessing
+                                        ? Colors.grey.shade400
+                                        : Colors.green,
+                                    width: 4,
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.black.withValues(alpha: 0.3),
+                                      blurRadius: 8,
+                                      spreadRadius: 2,
+                                    ),
+                                  ],
+                                ),
+                                child: Icon(
+                                  Icons.camera_alt,
+                                  size: 36,
+                                  color: _isProcessing
+                                      ? Colors.white
+                                      : Colors.green.shade700,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
 
